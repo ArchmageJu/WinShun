@@ -1,0 +1,206 @@
+name: Build WinShun (Opaline Glass)
+
+on:
+  push:
+    branches: [main, opaline-glass]
+    paths:
+      - 'src/app/qml/themes/**'
+      - '.github/workflows/build-windows.yml'
+  tags:
+    - 'v*'
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: 'Run tst_appearance verification'
+        type: boolean
+        default: true
+      build_installer:
+        description: 'Also build Inno Setup installer (.exe)'
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish GitHub Release with built packages'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.12.0 (MSVC 2022 x64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.0'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qttasktree qtshadertools'
+          dir: 'C:\Qt'
+          cache: true
+
+      - name: Ensure Ninja is available
+        run: |
+          . .\scripts\devshell.ps1
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          cmake --version
+          ninja --version
+
+      - name: Cache CMake downloaded dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/r/_deps
+          key: winshun-deps-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'src/*/CMakeLists.txt') }}
+          restore-keys: |
+            winshun-deps-
+
+      - name: Configure, build and deploy WinShun
+        run: |
+          $qtRoot = @($env:Qt6_DIR, $env:QT_ROOT_DIR, 'C:\Qt\6.12.0\msvc2022_64') |
+            Where-Object { $_ -and (Test-Path "$_\bin\qmake.exe") } |
+            Select-Object -First 1
+          if (-not $qtRoot) {
+            throw "Qt 6.12.0 kit root not found (Qt6_DIR='$env:Qt6_DIR', QT_ROOT_DIR='$env:QT_ROOT_DIR')"
+          }
+          Write-Host "Using Qt root: $qtRoot"
+          $env:QTDIR = $qtRoot
+          & .\scripts\build.ps1 -Config Release -QtDir $qtRoot -BuildDir build\r -DeployDir dist\WinShun
+
+      - name: Verify Opaline liquid theme (tst_appearance)
+        if: ${{ inputs.run_tests != false }}
+        env:
+          QT_QUICK_BACKEND: software
+          QT_ENABLE_HIGHDPI_SCALING: '0'
+          QT_SCALE_FACTOR: '1'
+        run: |
+          $qtRoot = @($env:Qt6_DIR, $env:QT_ROOT_DIR, 'C:\Qt\6.12.0\msvc2022_64') |
+            Where-Object { $_ -and (Test-Path "$_\bin\qmake.exe") } |
+            Select-Object -First 1
+          $env:PATH = "$qtRoot\bin;$env:PATH"
+          $tst = Get-ChildItem build\r -Recurse -Filter 'tst_appearance.exe' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $tst) { throw 'tst_appearance.exe not found under build\r' }
+          Write-Host "Running $tst"
+          & $tst glassAppearance liquidParts rowStates selectionTokens surfaceForegroundContrast
+          if ($LASTEXITCODE -ne 0) { throw "tst_appearance failed with exit code $LASTEXITCODE" }
+
+      - name: Generate Light & Dark liquid glass previews
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\previews\light, dist\previews\dark | Out-Null
+          $exe = (Resolve-Path 'dist\WinShun\WinShun.exe').Path
+          foreach ($pair in @(
+            @{ name = 'light'; extra = @() },
+            @{ name = 'dark';  extra = @('--dark') }
+          )) {
+            $out = (Resolve-Path "dist\previews\$($pair.name)").Path
+            $previewArgs = @('--preview-results', $out, '--row-states', '--style', 'liquid', '--glass', '--glass-levels', '50,50', '--renderer', 'software') + $pair.extra
+            $p = Start-Process -FilePath $exe -ArgumentList $previewArgs -PassThru -Wait
+            Write-Host "Preview $($pair.name) exited with $($p.ExitCode)"
+          }
+          Get-ChildItem dist\previews -Recurse | Select-Object FullName, Length
+
+      - name: Package Portable ZIP
+        id: pkg
+        run: |
+          $cm = Get-Content CMakeLists.txt -Raw
+          if ($cm -match 'VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            $ver = $Matches[1]
+          } else {
+            $ver = '0.0.0'
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path dist\release | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP "WinShun-portable-$ver"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\WinShun\data" | Out-Null
+          Copy-Item 'dist\WinShun\*' "$stage\WinShun" -Recurse
+          if (Test-Path 'installer\portable-data-README.txt') {
+            Copy-Item 'installer\portable-data-README.txt' "$stage\WinShun\data\README.txt"
+          }
+          $portable = "dist\release\WinShun-$ver-x64-opaline-portable.zip"
+          Compress-Archive -Path "$stage\WinShun" -DestinationPath $portable -CompressionLevel Optimal
+          Write-Host "Created $portable"
+
+      - name: Build Inno Setup installer (optional)
+        if: ${{ inputs.build_installer != false }}
+        run: |
+          $ver = '${{ steps.pkg.outputs.version }}'
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          $needInstall = $true
+          if ($iscc) {
+            $iv = [version](Get-Item $iscc).VersionInfo.ProductVersion
+            Write-Host "Found ISCC $iv at $iscc"
+            if ($iv -ge [version]'6.5.0') { $needInstall = $false }
+          }
+          if ($needInstall) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe',
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if ($iscc) {
+            $srcDir = (Resolve-Path 'dist\WinShun').Path
+            $outDir = (Resolve-Path 'dist\release').Path
+            & $iscc /Q "/DAppVersion=$ver" "/DSourceDir=$srcDir" "/DOutputDir=$outDir" '/DPackageSuffix=-opaline' 'installer\WinShun.iss'
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "ISCC exited with $LASTEXITCODE; continuing with portable ZIP."
+            }
+          } else {
+            Write-Warning "ISCC.exe not found; skipping setup installer."
+          }
+
+      - name: Generate SHA256SUMS
+        run: |
+          $files = Get-ChildItem dist\release -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path 'dist\release\SHA256SUMS.txt' -Encoding ascii
+          Get-Content 'dist\release\SHA256SUMS.txt'
+
+      - name: Upload Release Packages Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinShun-${{ steps.pkg.outputs.version }}-opaline-x64
+          path: dist/release/*
+          retention-days: 30
+
+      - name: Upload Light & Dark Preview Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinShun-${{ steps.pkg.outputs.version }}-opaline-previews
+          path: dist/previews/**
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}-opaline', steps.pkg.outputs.version) }}
+          name: WinShun ${{ steps.pkg.outputs.version }} (Opaline Glass)
+          generate_release_notes: true
+          files: dist/release/*
