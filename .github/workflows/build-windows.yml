@@ -3,11 +3,8 @@ name: Build WinShun (Opaline Glass)
 on:
   push:
     branches: [main, opaline-glass]
-    paths:
-      - 'src/app/qml/themes/**'
-      - '.github/workflows/build-windows.yml'
-  tags:
-    - 'v*'
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       run_tests:
