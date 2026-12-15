@@ -75,8 +75,9 @@ jobs:
           restore-keys: |
             winshun-deps-
 
-      - name: Configure, build and deploy WinShun
+      - name: Configure, build and deploy WinShun (targeted fast build)
         run: |
+          $ErrorActionPreference = 'Stop'
           $qtRoot = @($env:Qt6_DIR, $env:QT_ROOT_DIR, 'C:\Qt\6.12.0\msvc2022_64') |
             Where-Object { $_ -and (Test-Path "$_\bin\qmake.exe") } |
             Select-Object -First 1
@@ -85,7 +86,101 @@ jobs:
           }
           Write-Host "Using Qt root: $qtRoot"
           $env:QTDIR = $qtRoot
-          & .\scripts\build.ps1 -Config Release -QtDir $qtRoot -BuildDir build\r -DeployDir dist\WinShun
+          . .\scripts\devshell.ps1
+
+          $root = (Get-Location).Path
+          $binary = Join-Path $root 'build\r'
+          $dist = Join-Path $root 'dist\WinShun'
+
+          cmake --preset release -B $binary
+          if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
+
+          # Build only the shipped WinShun binaries, bundled plugins, capture plugin, and tst_appearance
+          # (skipping 181 unrelated test binaries and 16 optional plugin-library packages).
+          $targets = @(
+            'WinShun', 'WinShunSearch', 'WinShunMcp', 'ws',
+            'WinShunPluginHost', 'WinShunService', 'WinShunUpdate', 'WinShunExtract',
+            'bundled_plugins', 'WinShunCapture', 'WinShunCaptureApp'
+          )
+          if ('${{ inputs.run_tests }}' -ne 'false') {
+            $targets += 'tst_appearance'
+          }
+          cmake --build $binary --config Release --target @targets
+          if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
+
+          # Stage winshun.capture into build\r\library-plugins\winshun.capture (same layout as CMakeLists.txt)
+          $capDir = Join-Path $binary 'library-plugins\winshun.capture'
+          if (Test-Path $capDir) { Remove-Item $capDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$capDir\licenses", "$capDir\table" | Out-Null
+          Copy-Item "$root\src\capture-plugin\package\*" $capDir -Recurse -Force
+          Copy-Item "$binary\WinShunCapture.exe", "$binary\WinShunCaptureApp.dll" $capDir -Force
+          Copy-Item "$root\third_party\zxing-cpp\LICENSE" "$capDir\licenses\zxing-cpp.txt" -Force
+          Copy-Item "$root\third_party\miniz\LICENSE" "$capDir\licenses\miniz.txt" -Force
+          Copy-Item "$root\third_party\microtex\LICENSE" "$capDir\licenses\microtex.txt" -Force
+          Copy-Item "$root\third_party\microtex\res\GUST-FONT-LICENSE.txt" "$capDir\licenses\latinmodern-math.txt" -Force
+          Copy-Item "$binary\_deps\slanet-plus.onnx" "$capDir\table\slanet-plus.onnx" -Force
+          Copy-Item "$root\third_party\ppocr\LICENSE" "$capDir\licenses\paddleocr.txt" -Force
+
+          # Deploy dist\WinShun identically to scripts/build.ps1 -Deploy
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $dist, "$dist\fonts", "$dist\bin", "$dist\library-plugins", "$dist\licenses\pdfium", "$dist\licenses\onnxruntime", "$dist\imageformats" | Out-Null
+          Copy-Item "$binary\WinShun.exe", "$binary\WinShunSearch.exe", "$binary\WinShunMcp.exe", "$binary\WinShunPluginHost.exe", "$binary\WinShunService.exe", "$binary\WinShunUpdate.exe", "$binary\WinShunExtract.exe", "$binary\pdfium.dll" $dist
+          Copy-Item "$binary\fonts\AlibabaPuHuiTi-3-55-Regular.ttf" "$dist\fonts"
+          Copy-Item "$binary\bin\ws.exe" "$dist\bin"
+          Copy-Item "$binary\plugins" "$dist\plugins" -Recurse
+          Copy-Item $capDir "$dist\library-plugins\winshun.capture" -Recurse
+
+          $pdfium = Get-ChildItem "$binary\_deps" -Directory -Filter 'pdfium-*' | Sort-Object Name | Select-Object -Last 1
+          Copy-Item "$($pdfium.FullName)\LICENSE" "$dist\licenses\pdfium\LICENSE.txt"
+          Copy-Item "$($pdfium.FullName)\licenses\*" "$dist\licenses\pdfium"
+          Copy-Item "$root\third_party\miniz\LICENSE" "$dist\licenses\miniz.txt"
+          Copy-Item "$root\third_party\zstd\LICENSE" "$dist\licenses\zstd.txt"
+          Copy-Item "$root\third_party\phosphor\LICENSE" "$dist\licenses\phosphor.txt"
+          $ort = Get-ChildItem "$binary\_deps" -Directory -Filter 'onnxruntime-win-x64-*' | Sort-Object Name | Select-Object -Last 1
+          Copy-Item "$($ort.FullName)\LICENSE" "$dist\licenses\onnxruntime\LICENSE.txt"
+          Copy-Item "$($ort.FullName)\ThirdPartyNotices.txt" "$dist\licenses\onnxruntime"
+          Copy-Item "$root\third_party\ppocr\LICENSE" "$dist\licenses\paddleocr.txt"
+          Copy-Item "$root\resources\fonts\LICENSE.txt" "$dist\licenses\alibaba-font.txt"
+
+          & "$qtRoot\bin\windeployqt.exe" --qmldir "$root\src" --no-translations --no-system-d3d-compiler `
+            --no-system-dxc-compiler --no-opengl-sw --no-compiler-runtime `
+            --skip-plugin-types qmltooling,generic,networkinformation,tls,iconengines,imageformats `
+            --exclude-plugins qsqlibase,qsqlmimer,qsqloci,qsqlodbc,qsqlpsql `
+            --release "$dist\WinShun.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed' }
+
+          foreach ($codec in @('qgif', 'qjpeg', 'qsvg')) {
+            Copy-Item "$qtRoot\plugins\imageformats\$codec.dll" "$dist\imageformats"
+          }
+          $crt = Join-Path $env:VCToolsRedistDir 'x64\Microsoft.VC143.CRT'
+          if (-not (Test-Path $crt)) {
+            $crt = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+              Where-Object { Test-Path (Join-Path $_.FullName 'vcruntime140.dll') } |
+              Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          Get-ChildItem $crt -Filter '*.dll' | Where-Object { $_.Name -match '^(msvcp140|vcruntime140)' } |
+            ForEach-Object { Copy-Item $_.FullName $dist }
+
+          $shipped = @{}
+          Get-ChildItem $dist -Recurse -Include '*.dll', '*.exe' | ForEach-Object { $shipped[$_.Name.ToLower()] = $true }
+          $runtime = @{}
+          Get-ChildItem $crt -Filter '*.dll' | ForEach-Object { $runtime[$_.Name.ToLower()] = $true }
+          $lacking = @()
+          foreach ($bin in Get-ChildItem $dist -Recurse -Include '*.dll', '*.exe') {
+            $delayed = $false
+            foreach ($line in (& dumpbin /nologo /dependents $bin.FullName)) {
+              if ($line -match 'delay load') { $delayed = $true }
+              elseif ($line -match 'Image has the following dependencies') { $delayed = $false }
+              elseif (-not $delayed -and $line -match '^\s+(\S+\.dll)\s*$') {
+                $imp = $Matches[1].ToLower()
+                if (($runtime[$imp] -or $imp -like 'qt6*') -and -not $shipped[$imp]) {
+                  $lacking += "$($bin.Name) needs $imp"
+                }
+              }
+            }
+          }
+          if ($lacking) { throw "Missing deployed DLLs:`n$(($lacking | Sort-Object -Unique) -join "`n")" }
+          Write-Host "Deployed WinShun cleanly to $dist"
 
       - name: Verify Opaline liquid theme (tst_appearance)
         if: ${{ inputs.run_tests != false }}
