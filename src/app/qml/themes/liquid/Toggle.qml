@@ -26,8 +26,12 @@ Item {
         look: part.look
         dpr: part.dpr
         radius: !look ? 0 : part.kind === "check" ? look.controlRadius : look.pill(height)
-        baseColor: !look ? "transparent" : part.lit ? look.accentFill : part.hovered ? look.controlHover : look.controlPressed
-        edgeColor: !look ? "transparent" : part.lit ? look.accentFill : look.controlBorder
+        baseColor: !look ? "transparent"
+                 : part.lit ? (part.kind === "check" ? look.accentFill : look.switchOn)
+                 : part.hovered ? look.controlHover : look.controlPressed
+        edgeColor: !look ? "transparent"
+                 : part.lit ? (part.kind === "check" ? look.accentFill : look.switchOn)
+                 : look.controlBorder
     }
     Rectangle {
         id: knob

@@ -1,6 +1,8 @@
 import QtQuick
 
-// Selection uses a neutral fill and one accent marker, including navigation.
+// Opaline-aligned floating glass row: luminous white card with crisp hairline
+// border in light mode, translucent frosted glass card with subtle rim in dark
+// mode, without a colored left accent bar.
 Rectangle {
     id: part
 
@@ -12,17 +14,17 @@ Rectangle {
     property string role
     property real dpr: 1
     readonly property bool menu: role === "menu"
+    readonly property bool activeRow: !menu && (selected || current)
+    readonly property real hair: 1 / Math.max(1, dpr)
 
     radius: !look ? 0 : menu ? look.menuItemRadius : look.rowRadius
-    color: !look ? "transparent" : pressed ? look.pressed : selected || current ? look.selection : hovered ? look.hover : "transparent"
-
-    Rectangle {
-        x: 0
-        y: Math.round((part.height - height) * part.dpr / 2) / part.dpr
-        width: Math.round(3 * part.dpr) / part.dpr
-        height: Math.min(18, part.height - 8)
-        radius: part.look ? part.look.pill(width) : 0
-        visible: !part.menu && (part.selected || part.current)
-        color: part.look ? part.look.accentLine : "transparent"
-    }
+    antialiasing: radius > 0
+    color: !look ? "transparent"
+         : pressed ? look.pressed
+         : activeRow ? look.rowSelected
+         : menu && (selected || hovered) ? look.menuHover
+         : hovered ? look.rowHover
+         : "transparent"
+    border.width: activeRow ? hair : 0
+    border.color: look && activeRow ? look.rowSelectedEdge : "transparent"
 }

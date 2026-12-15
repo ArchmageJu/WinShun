@@ -7,6 +7,6 @@ GlassSurface {
     property bool tag: false
 
     radius: corner >= 0 ? corner : look ? look.cardRadius : 0
-    baseColor: !look || inset ? "transparent" : tag ? look.control : look.cardFill
+    baseColor: !look || inset ? "transparent" : tag ? look.control : hovered ? look.cardFillHover : look.cardFill
     edgeColor: !look || inset ? "transparent" : look.cardBorder
 }
