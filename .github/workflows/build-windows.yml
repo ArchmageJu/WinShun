@@ -37,17 +37,26 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache Qt 6.12.0 (MSVC 2022 x64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: C:\Qt\6.12.0
+          key: qt-6.12.0-win64_msvc2022_64-tasktree-shadertools-v1
 
       - name: Install Qt 6.12.0 (MSVC 2022 x64)
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.12.0'
-          host: 'windows'
-          target: 'desktop'
-          arch: 'win64_msvc2022_64'
-          modules: 'qttasktree qtshadertools'
-          dir: 'C:\Qt'
-          cache: true
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --upgrade "git+https://github.com/miurahr/aqtinstall.git@4c75985"
+          python -m aqt install-qt windows desktop 6.12.0 win64_msvc2022_64 --outputdir C:\Qt -m qttasktree qtshadertools
+          if ($LASTEXITCODE -ne 0) { throw "aqt install-qt failed ($LASTEXITCODE)" }
+          if (-not (Test-Path 'C:\Qt\6.12.0\msvc2022_64\bin\qmake.exe')) {
+            Get-ChildItem C:\Qt -Depth 3
+            throw 'Qt 6.12.0 qmake.exe not found after installation'
+          }
 
       - name: Ensure Ninja is available
         run: |
@@ -191,6 +200,7 @@ jobs:
         with:
           name: WinShun-${{ steps.pkg.outputs.version }}-opaline-previews
           path: dist/previews/**
+          if-no-files-found: ignore
           retention-days: 14
 
       - name: Publish GitHub Release
